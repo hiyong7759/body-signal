@@ -4,8 +4,9 @@
  * 점수·문턱·문구는 rules.js에서 읽고, 여기에는 계산 순서만 둔다.
  * 화면(app.js)과 독립이라 브라우저와 Node 테스트 양쪽에서 같은 결과가 나온다.
  *
- * 계산 순서: 진단 상태 → 오늘 사실(facts) → 회복(+) → 부하(-) → 위험 조합(-)
+ * 계산 순서: 진단 상태 → 오늘 사실(facts) → 회복(+) → 부하(-, 전날 이월 포함) → 위험 조합(-)
  *          → 수치 기준 예산(objective) → 체감 반영 → 괴리 상한 → 진단 상한 → 신호등
+ *          → 오늘의 권장 한도 → 입력 정확도
  */
 (function (g) {
   'use strict';
@@ -132,7 +133,8 @@
       if (h != null) debt += Math.max(0, F.targetSleepHours - h);
     }
 
-    const prevHard = records[addDays(date, -1)]?.quick?.exercise === 'hard';
+    const prevQ = records[addDays(date, -1)]?.quick || {};
+    const prevHard = prevQ.exercise === 'hard';
 
     const facts = {
       date,
@@ -150,6 +152,7 @@
       sleepDebt: debt,
       fatigue: debt >= F.debtLimitHours || tags.includes(F.tagId),
       hardStreak: exerciseLevel === 3 && prevHard,
+      prevAlcoholLevel: levelOf('alcohol', prevQ.alcohol),
       feel: num(f.score),
       tags,
       tagCount: tags.length,
@@ -157,6 +160,23 @@
     };
     for (const t of rules.tags) facts['tag_' + t.id] = tags.includes(t.id);
     return facts;
+  }
+
+  /* ---------- 원시 부하 ---------- */
+
+  // 진단 배수를 곱하기 전 운동·카페인·음주·스트레스 점수. 오늘 계산과 전날 이월 계산이 같이 쓴다.
+  function rawLoads(q, rules) {
+    const L = rules.loads;
+    const exBase = L.exercise.points[q.exercise] || 0;
+    const mins = num(q.exerciseMinutes);
+    const exFactor = exBase > 0 && mins != null ? clamp(mins / L.exercise.minutes.ref, L.exercise.minutes.min, L.exercise.minutes.max) : 1;
+    const stress = num(q.stress);
+    return {
+      exercise: exBase * exFactor,
+      caffeine: L.caffeine[q.caffeine] || 0,
+      alcohol: L.alcohol[q.alcohol] || 0,
+      stress: stress != null ? (stress - 1) * L.stress.perLevel : 0,
+    };
   }
 
   /* ---------- 하루 계산 ---------- */
@@ -238,15 +258,22 @@
       loadSum += p;
       add(key, label, -p, 'load', m > 1 && p > 0 ? '진단 관리 중이라 감점이 커짐' : undefined);
     };
-    const exBase = L.exercise.points[q.exercise] || 0;
-    const mins = facts.exerciseMinutes;
-    const exFactor = exBase > 0 && mins != null ? clamp(mins / L.exercise.minutes.ref, L.exercise.minutes.min, L.exercise.minutes.max) : 1;
-    load('exercise', '운동', exBase * exFactor, 'exercise');
-    load('caffeine', '카페인', L.caffeine[q.caffeine] || 0, 'caffeine');
-    load('alcohol', '음주', L.alcohol[q.alcohol] || 0, 'alcohol');
-    load('stress', '스트레스', facts.stress != null ? (facts.stress - 1) * L.stress.perLevel : 0, 'stress');
+    const raw = rawLoads(q, rules);
+    load('exercise', '운동', raw.exercise, 'exercise');
+    load('caffeine', '카페인', raw.caffeine, 'caffeine');
+    load('alcohol', '음주', raw.alcohol, 'alcohol');
+    load('stress', '스트레스', raw.stress, 'stress');
     const stepTier = facts.steps == null ? 0 : L.steps.filter((t) => facts.steps >= t.from).reduce((m, t) => Math.max(m, t.points), 0);
     load('steps', '많은 걸음 수', stepTier, 'steps');
+
+    const prevRec = records[addDays(date, -1)];
+    if (prevRec?.quick) {
+      const prev = rawLoads(prevRec.quick, rules);
+      const ratio = rules.carryover.ratio;
+      const carry = Object.keys(ratio).reduce((s, k) => s + (prev[k] || 0) * ratio[k], 0);
+      loadSum += carry;
+      add('carryover', '전날 부하 이월', -carry, 'load', '어제 운동·음주·스트레스의 남은 영향');
+    }
 
     // 5) 위험 조합(-)
     const comboMult = mult('combo');
@@ -271,6 +298,7 @@
     // 6) 수치 기준 예산 → 체감 반영 → 괴리 상한
     const objective = clamp(recoverySum - loadSum - comboSum, 0, 100);
     const gfacts = { ...facts, objective };
+    const gapLimits = [];
 
     const F = rules.feel;
     let feelPts = 0;
@@ -287,10 +315,12 @@
       if (!test(r.when, gfacts)) continue;
       if (r.kind === 'hidden_risk') hiddenDone = true;
       if (r.cap != null) capGap = Math.min(capGap, r.cap);
+      if (r.limits) gapLimits.push({ limits: r.limits, reason: r.title });
       gap = gap || { id: r.id, kind: r.kind };
       warnings.push({ id: r.id, kind: 'gap', level: r.level, title: r.title, message: r.message });
     }
 
+    const rawTotal = recoverySum - loadSum - comboSum + feelPts;
     let budget = clamp(objective + feelPts, 0, 100);
     if (budget > capGap) {
       add('gap_cap', '괴리 경고 상한', capGap - budget, 'cap');
@@ -315,7 +345,52 @@
     const S2 = rules.signal;
     const greenMin = Math.round(S2.greenMin + S2.strictShift.green * strict);
     const yellowMin = Math.round(S2.yellowMin + S2.strictShift.yellow * strict);
-    const signal = budget >= greenMin ? 'green' : budget >= yellowMin ? 'yellow' : 'red';
+    let signal = budget >= greenMin ? 'green' : budget >= yellowMin ? 'yellow' : 'red';
+
+    // 9) 입력 정확도(낮으면 초록불 보류)
+    const C = rules.confidence;
+    const have = {
+      sleep: facts.sleepHours != null || facts.sleepScore != null,
+      rhr: facts.rhrDelta != null,
+      exercise: !!q.exercise, caffeine: !!q.caffeine, alcohol: !!q.alcohol,
+      stress: facts.stress != null,
+      feel: facts.feel != null,
+    };
+    const score = Object.entries(C.weights).reduce((s, [k, w]) => s + (have[k] ? w : 0), 0);
+    const confLevel = score >= C.high ? 'high' : score >= C.medium ? 'medium' : 'low';
+    let greenBlocked = false;
+    if (confLevel === 'low' && C.lowBlocksGreen && signal === 'green') {
+      signal = 'yellow';
+      greenBlocked = true;
+      warnings.push({ id: 'low_confidence', kind: 'data', level: 'info', title: '입력이 적어 판단 보류', message: '수면·체감 같은 핵심 값이 빠져 있어 초록불 대신 노란불로 보여 줍니다. 입력을 채우면 다시 계산됩니다.' });
+    }
+
+    // 10) 오늘의 권장 한도: 신호등 기본값에 괴리·진단 한도를 겹쳐 가장 엄격한 쪽을 쓴다
+    const LM = rules.limits;
+    const sources = [{ limits: LM.bySignal[signal], reason: `신호등 ${S2.levels[signal].label}` }, ...gapLimits];
+    for (const x of live) {
+      if (x.strictness >= LM.diagnosisMinStrictness && cat(x).limits) sources.push({ limits: cat(x).limits, reason: x.diag.name || cat(x).label });
+    }
+    const limits = LM.keys.map(({ key, label }) => {
+      const opts = rules.options[key];
+      const lv = (id) => opts.find((o) => o.id === id)?.level;
+      let max = null;
+      let reason = null;
+      for (const src of sources) {
+        const id = src.limits[key];
+        if (id == null) continue;
+        if (max == null || lv(id) < lv(max)) { max = id; reason = src.reason; }
+      }
+      const actual = q[key] ?? null;
+      return {
+        key, label, max,
+        maxLabel: opts.find((o) => o.id === max)?.label,
+        actual,
+        actualLabel: opts.find((o) => o.id === actual)?.label ?? null,
+        over: actual != null && max != null && lv(actual) > lv(max),
+        reason,
+      };
+    });
 
     const missing = [];
     if (facts.sleepHours == null) missing.push('수면 시간');
@@ -349,6 +424,9 @@
         daysLeft: x.daysLeft,
         reason: x.reason,
       })),
+      limits,
+      overdraft: rawTotal < 0 ? Math.round(-rawTotal) : 0,
+      confidence: { level: confLevel, label: C.labels[confLevel], score, greenBlocked },
       missing,
       hasRecord: Object.keys(rec).length > 0,
       facts,

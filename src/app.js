@@ -21,7 +21,7 @@
   const longDate = (s) => `${+s.slice(5, 7)}월 ${+s.slice(8, 10)}일 (${WD[new Date(s + 'T00:00:00Z').getUTCDay()]})`;
   const EMOJI = { green: '🟢', yellow: '🟡', red: '🔴' };
 
-  const today = localToday();
+  let today = localToday();
   let state = B.load(localStorage);
   let date = today;
   let view = 'today';
@@ -140,24 +140,43 @@
       el.innerHTML = `${head}<p class="guide">이 날은 기록이 없습니다. 아래에서 입력하면 바로 계산됩니다.</p>${dxBadges(r)}`;
       return;
     }
-    const alerts = r.warnings.filter((w) => w.level === 'alert');
-    const warns = r.warnings.filter((w) => w.level !== 'alert');
+    const order = { alert: 0, warn: 1, info: 2 };
+    const sorted = [...r.warnings].sort((a, b) => order[a.level] - order[b.level]);
+    const SHOW = 3;
+    const first = sorted.filter((w, i) => w.level === 'alert' || i < SHOW);
+    const rest = sorted.slice(first.length);
     const li = (w) => `<li class="${w.level}"><b>${esc(w.title)}</b>${esc(w.message)}</li>`;
+    const warnHtml = !sorted.length ? '' : `<ul class="warns">${first.map(li).join('')}</ul>${rest.length ? `<details class="more"><summary>경고 ${rest.length}개 더 보기</summary><ul class="warns">${rest.map(li).join('')}</ul></details>` : ''}`;
     el.innerHTML = `${head}
       ${gaugeSvg(r)}
+      ${r.overdraft ? `<div class="overdraft">예산 초과 <b>${r.overdraft}</b>점 — 회복보다 부하가 이만큼 더 큽니다</div>` : ''}
       <div class="pill ${r.signal}">${EMOJI[r.signal]} ${esc(r.signalLabel)}</div>
       <p class="guide">${esc(r.guide)}</p>
+      ${limitsHtml(r)}
       <div class="hint">신호등 기준: 🟢 ${r.thresholds.green}점 이상 · 🟡 ${r.thresholds.yellow}점 이상${r.cap != null ? ` · 진단 관리 상한 ${r.cap}점` : ''}</div>
       ${dxBadges(r)}
-      ${r.warnings.length ? `<ul class="warns">${[...alerts, ...warns].map(li).join('')}</ul>` : ''}
+      ${warnHtml}
       ${r.missing.length ? `<div class="missing">입력 안 됨: ${r.missing.join(', ')} (없는 값은 중간값으로 계산)</div>` : ''}
       ${breakdownHtml(r)}`;
+  }
+
+  function limitsHtml(r) {
+    const cells = r.limits
+      .filter((l) => l.max)
+      .map((l) => `<div class="lim${l.over ? ' over' : ''}" title="기준: ${esc(l.reason)}">
+        <span class="k">${esc(l.label)}</span>
+        <span class="v">${l.max === 'none' ? '하지 않기' : l.max === 'rest' ? '쉬기' : `${esc(l.maxLabel)}까지`}</span>
+        <span class="a">${l.actual ? `지금 ${esc(l.actualLabel)}` : '&nbsp;'}</span>${l.over ? '<span class="o">⚠ 초과</span>' : ''}</div>`);
+    return `<div class="limits" aria-label="오늘의 권장 한도">${cells.join('')}</div>`;
   }
 
   function dxBadges(r) {
     const items = r.diagnoses
       .filter((d) => d.phase !== 'resolved')
       .map((d) => `<span class="badge dx">🩺 ${esc(d.name || d.categoryLabel)} · ${esc(d.phaseLabel)}${d.daysLeft ? ` · ${d.daysLeft}일 남음` : ''}</span>`);
+    if (r.hasRecord && r.confidence.level !== 'high') {
+      items.push(`<span class="badge">입력 정확도 ${esc(r.confidence.label)}</span>`);
+    }
     if (r.gap) {
       const w = r.warnings.find((x) => x.id === r.gap.id);
       items.push(`<span class="badge ${w.level}">${r.gap.kind === 'masked' ? '↕' : '⚠'} ${esc(w.title)}</span>`);
@@ -211,7 +230,7 @@
             return `<div class="dx-item"><div class="t">${esc(d.name)}</div>
               <div class="hint">${esc(cat.label)} · ${d.startDate} 시작 · ${span}</div>
               <div>${label}${p.strictness ? ` · 엄격도 ${p.strictness.toFixed(1)}` : ''}${p.reason === 'recovered' ? ' (회복 확인)' : p.reason === 'buffer_end' ? ' (완충 기간 종료)' : p.reason === 'manual' ? ' (직접 종료)' : ''}</div>
-              <div class="row"><button data-dx-end="${d.id}">${date} 종료 처리</button><button class="danger" data-dx-del="${d.id}">삭제</button></div></div>`;
+              <div class="row">${d.resolvedOn ? `<button data-dx-reopen="${d.id}">종료 취소(${d.resolvedOn} 종료됨)</button>` : `<button data-dx-end="${d.id}">${date} 종료 처리</button>`}<button class="danger" data-dx-del="${d.id}">삭제</button></div></div>`;
           })
           .join('')
       : '<p class="hint">등록된 진단이 없습니다.</p>';
@@ -241,6 +260,7 @@
       if (!b) return;
       if (b.dataset.dxDel && confirm('이 진단 기록을 삭제할까요?')) state.diagnoses = state.diagnoses.filter((d) => d.id !== b.dataset.dxDel);
       else if (b.dataset.dxEnd) state.diagnoses.find((d) => d.id === b.dataset.dxEnd).resolvedOn = date;
+      else if (b.dataset.dxReopen) delete state.diagnoses.find((d) => d.id === b.dataset.dxReopen).resolvedOn;
       else return;
       persist();
       renderAll();
@@ -355,6 +375,23 @@
     $('#trendBars').addEventListener('click', (e) => {
       const b = e.target.closest('.bar');
       if (b) { setDate(b.dataset.date); showView('today'); }
+    });
+    // 앱을 켜 둔 채 날짜가 바뀌거나 다른 탭에서 저장하면 화면을 맞춘다
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      const now = localToday();
+      if (now !== today) {
+        const wasToday = date === today;
+        today = now;
+        input.max = today;
+        if (wasToday) setDate(today);
+      }
+    });
+    window.addEventListener('storage', (e) => {
+      if (e.key !== B.STORAGE_KEY) return;
+      state = B.load(localStorage);
+      syncForm();
+      renderAll();
     });
     syncForm();
     renderAll();

@@ -102,7 +102,8 @@ test('수치 양호 + 체감 저하(태그 없음) → 노란불 이하로 제�
 test('수치 양호 + 태그 1개(체감 보통) → 경고만, 예산 상한은 없음', () => {
   const r = B.computeDay(TODAY, day({ ...calm, feel: { score: 4, tags: ['muscle_ache'] } }));
   assert.equal(r.gap.id, 'hidden_tag');
-  assert.ok(r.budget > 59 || r.budget === B.computeDay(TODAY, day({ ...calm, feel: { score: 4, tags: ['muscle_ache'] } })).budget);
+  assert.ok(!r.breakdown.some((b) => b.key === 'gap_cap'), '상한이 걸리면 안 된다');
+  assert.ok(r.budget > 59);
 });
 
 test('수치 불량 + 체감 양호 → 버티는 상태 경고', () => {
@@ -233,4 +234,55 @@ test('CSV 가져오기: 자동 수집 계층만 채우고 잘못된 줄은 건�
 test('모델: 기록 병합은 들어온 계층 필드만 덮어쓴다', () => {
   const m = B.mergeRecord({ auto: { rhr: 58, steps: 1 }, quick: { stress: 2 } }, { auto: { rhr: 60 } });
   assert.deepEqual(m, { auto: { rhr: 60, steps: 1 }, quick: { stress: 2 } });
+});
+
+test('전날 부하가 오늘로 일부 이월된다(과음 다음 날)', () => {
+  const plain = B.computeDay(TODAY, day(calm));
+  const state = day(calm);
+  state.records['2026-12-16'] = { quick: { alcohol: 'heavy', exercise: 'hard' } };
+  const r = B.computeDay(TODAY, state);
+  const carry = r.breakdown.find((b) => b.key === 'carryover');
+  assert.ok(carry && carry.points < 0);
+  assert.ok(r.budget < plain.budget);
+});
+
+test('전날 과음 + 오늘 고강도 운동 조합 경고', () => {
+  const state = day({ ...calm, quick: { ...calm.quick, exercise: 'hard' } });
+  state.records['2026-12-16'] = { quick: { alcohol: 'heavy' } };
+  assert.ok(ids(B.computeDay(TODAY, state)).includes('hangover_hard_exercise'));
+});
+
+test('권장 한도: 빨간불이면 운동 가벼움·음주 금지, 입력이 넘으면 초과 표시', () => {
+  const s = B.SCENARIOS.find((x) => x.id === 'stack').record;
+  const r = B.computeDay(TODAY, day(s));
+  const lim = Object.fromEntries(r.limits.map((l) => [l.key, l]));
+  assert.equal(r.signal, 'red');
+  assert.equal(lim.exercise.max, 'light');
+  assert.equal(lim.alcohol.max, 'none');
+  assert.ok(lim.exercise.over && lim.alcohol.over && lim.caffeine.over);
+});
+
+test('권장 한도: 감염 의심 태그는 운동을 쉬기로, 소화기 진단은 카페인 금지로 조인다', () => {
+  const viral = B.computeDay(TODAY, day(B.SCENARIOS.find((x) => x.id === 'hidden').record));
+  assert.equal(viral.limits.find((l) => l.key === 'exercise').max, 'rest');
+  const dx = [{ id: 'a', category: 'digestive', type: 'acute', startDate: TODAY, durationDays: 5 }];
+  const r = B.computeDay(TODAY, day(calm, { diagnoses: dx }));
+  const caf = r.limits.find((l) => l.key === 'caffeine');
+  assert.equal(caf.max, 'none');
+  assert.ok(caf.over);
+});
+
+test('입력이 적으면 정확도 낮음, 초록불을 주지 않는다', () => {
+  const r = B.computeDay(TODAY, { records: { [TODAY]: { feel: { score: 4 } } }, profile: {}, diagnoses: [] });
+  assert.equal(r.confidence.level, 'low');
+  assert.notEqual(r.signal, 'green');
+  assert.ok(ids(r).includes('low_confidence'));
+  assert.equal(B.computeDay(TODAY, day(calm)).confidence.level, 'high');
+});
+
+test('0점 아래로 내려간 만큼 예산 초과분으로 알려 준다', () => {
+  const r = B.computeDay(TODAY, day(B.SCENARIOS.find((x) => x.id === 'stack').record));
+  assert.equal(r.budget, 0);
+  assert.ok(r.overdraft > 0);
+  assert.equal(B.computeDay(TODAY, day(calm)).overdraft, 0);
 });

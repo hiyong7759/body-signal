@@ -89,6 +89,12 @@
       ],
     },
 
+    // 전날 부하 이월: 어제의 운동·음주·스트레스 점수 중 이 비율이 오늘 부하로 넘어온다.
+    // 수면으로 다 풀리지 않는 근육 피로·숙취·긴장 잔여분을 반영하려는 것.
+    carryover: {
+      ratio: { exercise: 0.4, alcohol: 0.5, stress: 0.2 },
+    },
+
     // 피로 누적 판정(늦은 카페인 + 피로 누적 같은 조합에 쓴다).
     fatigue: {
       targetSleepHours: 7,
@@ -137,6 +143,13 @@
         message: '고강도 운동이 이틀 이어졌습니다. 오늘은 강도를 낮추거나 쉬세요.',
       },
       {
+        id: 'hangover_hard_exercise',
+        title: '전날 과음 + 고강도 운동',
+        when: { all: [{ f: 'prevAlcoholLevel', op: 'gte', v: 2 }, { f: 'exerciseLevel', op: 'gte', v: 3 }] },
+        points: 6,
+        message: '어제 과음의 영향이 남아 있는 날입니다. 고강도 운동은 하루 미루세요.',
+      },
+      {
         id: 'afternoon_caffeine_poor_sleep',
         title: '오후 카페인 + 수면 부족',
         when: { all: [{ f: 'caffeineLevel', op: 'gte', v: 2 }, { f: 'sleepPoor', op: 'eq', v: true }] },
@@ -150,7 +163,7 @@
       id: 'load_stack',
       title: '부하 요인 중첩',
       startAt: 3,
-      perExtra: 6,
+      perExtra: 5,
       factors: [
         { id: 'exercise', label: '보통 이상 운동', when: { f: 'exerciseLevel', op: 'gte', v: 2 } },
         { id: 'caffeine', label: '오후 이후 카페인', when: { f: 'caffeineLevel', op: 'gte', v: 2 } },
@@ -179,6 +192,7 @@
           level: 'alert',
           when: { all: [{ f: 'objective', op: 'gte', v: 65 }, { f: 'hasViralTag', op: 'eq', v: true }] },
           cap: 39,
+          limits: { exercise: 'rest' },
           title: '수치는 좋은데 감염 신호',
           message: '워치 수치가 놓친 초기 바이러스 가능성이 있습니다. 오늘은 운동을 쉬고 부하를 줄이는 것이 맞습니다.',
         },
@@ -211,6 +225,7 @@
           level: 'warn',
           when: { all: [{ f: 'objective', op: 'lt', v: 65 }, { f: 'hasViralTag', op: 'eq', v: true }] },
           cap: null,
+          limits: { exercise: 'rest' },
           title: '감염 초기 신호 의심',
           message: '목·코 불편감이 있습니다. 운동을 쉬고 수면과 수분을 우선하세요.',
         },
@@ -238,6 +253,31 @@
       },
     },
 
+    // 오늘의 권장 한도. 신호등별 기본 한도에 괴리 규칙·진단의 limits가 더 엄격하게 겹친다.
+    // 값은 options의 id이며 "이 단계까지 허용"을 뜻한다. 오늘 입력이 한도를 넘으면 화면에 초과로 표시한다.
+    limits: {
+      keys: [
+        { key: 'exercise', label: '운동' },
+        { key: 'caffeine', label: '카페인' },
+        { key: 'alcohol', label: '음주' },
+      ],
+      bySignal: {
+        green: { exercise: 'hard', caffeine: 'afternoon', alcohol: 'light' },
+        yellow: { exercise: 'moderate', caffeine: 'morning', alcohol: 'none' },
+        red: { exercise: 'light', caffeine: 'morning', alcohol: 'none' },
+      },
+      diagnosisMinStrictness: 0.5, // 진단 엄격도가 이 이상일 때만 진단 한도를 적용
+    },
+
+    // 입력 정확도. 없는 값은 중간값으로 계산하므로, 입력이 적으면 점수가 실제와 다를 수 있음을 알린다.
+    confidence: {
+      weights: { sleep: 3, rhr: 1, exercise: 1, caffeine: 1, alcohol: 1, stress: 1, feel: 2 },
+      high: 8,
+      medium: 5,
+      labels: { high: '높음', medium: '보통', low: '낮음' },
+      lowBlocksGreen: true, // 정확도 낮음이면 초록불을 주지 않는다(모르면 보수적으로)
+    },
+
     // 임상 오버라이드. 진단 중에는 예산 상한을 낮추고 관련 항목 감점을 키운다.
     // multipliers: 해당 항목 점수에 곱하는 배수(엄격도 1.0일 때). combo는 위험 조합 전체.
     // capDrop: 엄격도 1.0일 때 예산 상한이 100에서 내려가는 폭.
@@ -257,10 +297,10 @@
           label: '급성 바이러스/감기·독감',
           capDrop: 45,
           multipliers: { exercise: 2.0, rhr: 2.0, stress: 1.3, combo: 1.3 },
-          thresholds: { rhrWarnDelta: 3 },
+          thresholds: { rhrWarnDelta: 3 }, // 심박 경고는 공통 경고(rhr_warn)가 이 낮아진 문턱으로 낸다
+          limits: { exercise: 'light', alcohol: 'none' },
           watch: [
             { when: { f: 'exerciseLevel', op: 'gte', v: 2 }, level: 'warn', message: '감염 회복 중 보통 이상 운동은 회복을 늦춥니다. 휴식이나 가벼운 활동만 하세요.' },
-            { when: { f: 'rhrWarn', op: 'eq', v: true }, level: 'warn', message: '안정시 심박이 평소보다 {rhrDelta}bpm 높습니다. 회복이 더딘 신호일 수 있습니다.' },
           ],
         },
         musculoskeletal: {
@@ -268,6 +308,7 @@
           capDrop: 30,
           multipliers: { exercise: 1.8, steps: 2.0, combo: 1.3 },
           thresholds: {},
+          limits: { exercise: 'light' },
           watch: [
             { when: { f: 'exerciseLevel', op: 'gte', v: 3 }, level: 'warn', message: '부상·통증 관리 중 고강도 운동은 피하세요.' },
             { when: { f: 'steps', op: 'gte', v: 12000 }, level: 'warn', message: '걸음 수가 많아 통증 부위에 부담이 갈 수 있습니다.' },
@@ -279,6 +320,7 @@
           capDrop: 30,
           multipliers: { caffeine: 2.0, alcohol: 2.0, stress: 1.6, combo: 1.3 },
           thresholds: {},
+          limits: { caffeine: 'none', alcohol: 'none' },
           watch: [
             { when: { f: 'alcoholLevel', op: 'gte', v: 1 }, level: 'warn', message: '소화기 질환 관리 중 음주는 피하세요.' },
             { when: { f: 'caffeineLevel', op: 'gte', v: 1 }, level: 'warn', message: '카페인은 소화기에 자극이 될 수 있습니다.' },
@@ -290,6 +332,7 @@
           capDrop: 35,
           multipliers: { caffeine: 2.0, sleep: 1.5, stress: 1.8, combo: 1.3 },
           thresholds: { rhrWarnDelta: 3, sleepPoorHours: 7 },
+          limits: { caffeine: 'morning', alcohol: 'none' },
           watch: [
             { when: { f: 'caffeineLevel', op: 'gte', v: 2 }, level: 'warn', message: '혈압·자율신경 관리 중 오후 이후 카페인은 피하세요.' },
             { when: { f: 'sleepPoor', op: 'eq', v: true }, level: 'warn', message: '수면 부족은 자율신경 회복을 방해합니다.' },
