@@ -23,7 +23,17 @@
   const NS = (g.BodySignal = g.BodySignal || {});
   const STORAGE_KEY = 'bodysignal.v1';
 
-  const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+  // 실제로 있는 날짜이고 2000~2100년 사이일 때만 받는다(엉뚱한 날짜가 계산을 멈추거나 느리게 하지 않게)
+  const isDate = (s) => {
+    if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+    const y = +s.slice(0, 4);
+    if (y < 2000 || y > 2100) return false;
+    const d = new Date(s + 'T00:00:00Z');
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
+  };
+  const MAX_DAYS = 3650; // 진단 기간·완충 기간 상한(10년). 근거 없음 — 날짜 계산이 깨지지 않는 범위
+  const ID_RE = /^[\w-]{1,40}$/; // 진단 id는 화면 속성에 들어가므로 영문·숫자·_- 만 허용
+  const newId = () => 'dx_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const num = (v) => (v === '' || v == null || !Number.isFinite(+v) ? null : +v);
   const clampInt = (v, lo, hi) => {
     const n = num(v);
@@ -71,15 +81,15 @@
   function normalizeDiagnosis(raw, rules = NS.rules) {
     if (!raw || !isDate(raw.startDate) || !rules.diagnosis.categories[raw.category]) return null;
     const d = {
-      id: String(raw.id || 'dx_' + Math.random().toString(36).slice(2, 8)),
+      id: ID_RE.test(String(raw.id ?? '')) ? String(raw.id) : newId(),
       name: String(raw.name || rules.diagnosis.categories[raw.category].label).slice(0, 60),
       category: raw.category,
       type: raw.type === 'chronic' ? 'chronic' : 'acute',
       startDate: raw.startDate,
-      durationDays: Math.max(1, Math.round(num(raw.durationDays) || 7)),
+      durationDays: Math.min(MAX_DAYS, Math.max(1, Math.round(num(raw.durationDays) || 7))),
     };
     const buf = num(raw.returnBufferDays);
-    if (buf != null) d.returnBufferDays = Math.max(1, Math.round(buf));
+    if (buf != null) d.returnBufferDays = Math.min(MAX_DAYS, Math.max(1, Math.round(buf)));
     if (raw.returnCondition) {
       const fm = clampInt(raw.returnCondition.feelMin, 1, 5);
       const rd = num(raw.returnCondition.rhrDeltaMax);
@@ -101,7 +111,15 @@
       const rec = normalizeRecord(r, rules);
       if (rec) s.records[date] = rec;
     }
-    s.diagnoses = (Array.isArray(raw.diagnoses) ? raw.diagnoses : []).map((d) => normalizeDiagnosis(d, rules)).filter(Boolean);
+    const seen = new Set();
+    s.diagnoses = (Array.isArray(raw.diagnoses) ? raw.diagnoses : [])
+      .map((d) => normalizeDiagnosis(d, rules))
+      .filter(Boolean)
+      .map((d) => {
+        if (seen.has(d.id)) d.id = newId(); // 같은 id가 둘이면 삭제·종료 버튼이 엉뚱한 진단을 건드린다
+        seen.add(d.id);
+        return d;
+      });
     return s;
   }
 

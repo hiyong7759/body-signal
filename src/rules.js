@@ -91,8 +91,12 @@
 
     // 전날 부하 이월: 어제의 운동·음주·스트레스 점수 중 이 비율이 오늘 부하로 넘어온다.
     // 수면으로 다 풀리지 않는 근육 피로·숙취·긴장 잔여분을 반영하려는 것.
+    // 진단 배수는 오늘 기준으로 곱한다(소화기 진단 중이면 어제 음주 잔여분도 더 무겁게).
     carryover: {
-      ratio: { exercise: 0.4, alcohol: 0.5, stress: 0.2 },
+      ratio: { exercise: 0.4, alcohol: 0.5, stress: 0.2 }, // 근거 없음
+      max: 12, // 이월 합계 상한. 근거 없음 — 하루 전 원인 하나로 오늘이 통째로 무너지지 않게
+      label: '전날 부하 이월',
+      note: '어제 운동·음주·스트레스의 남은 영향',
     },
 
     // 피로 누적 판정(늦은 카페인 + 피로 누적 같은 조합에 쓴다).
@@ -139,14 +143,15 @@
         id: 'consecutive_hard',
         title: '이틀 연속 고강도 운동',
         when: { f: 'hardStreak', op: 'eq', v: true },
-        points: 8,
+        points: 0, // 어제 운동 잔여분은 전날 부하 이월이 이미 깎는다. 여기서는 경고만
+
         message: '고강도 운동이 이틀 이어졌습니다. 오늘은 강도를 낮추거나 쉬세요.',
       },
       {
         id: 'hangover_hard_exercise',
         title: '전날 과음 + 고강도 운동',
         when: { all: [{ f: 'prevAlcoholLevel', op: 'gte', v: 2 }, { f: 'exerciseLevel', op: 'gte', v: 3 }] },
-        points: 6,
+        points: 0, // 어제 음주 잔여분은 전날 부하 이월이 이미 깎는다. 여기서는 경고만
         message: '어제 과음의 영향이 남아 있는 날입니다. 고강도 운동은 하루 미루세요.',
       },
       {
@@ -163,7 +168,7 @@
       id: 'load_stack',
       title: '부하 요인 중첩',
       startAt: 3,
-      perExtra: 5,
+      perExtra: 5, // 근거 없음 — 쌍 조합 감점과 겹쳐 세지는 몫을 고려해 낮게
       factors: [
         { id: 'exercise', label: '보통 이상 운동', when: { f: 'exerciseLevel', op: 'gte', v: 2 } },
         { id: 'caffeine', label: '오후 이후 카페인', when: { f: 'caffeineLevel', op: 'gte', v: 2 } },
@@ -190,7 +195,7 @@
           id: 'hidden_viral',
           kind: 'hidden_risk',
           level: 'alert',
-          when: { all: [{ f: 'objective', op: 'gte', v: 65 }, { f: 'hasViralTag', op: 'eq', v: true }] },
+          when: { all: [{ f: 'sleepKnown', op: 'eq', v: true }, { f: 'objective', op: 'gte', v: 65 }, { f: 'hasViralTag', op: 'eq', v: true }] },
           cap: 39,
           limits: { exercise: 'rest' },
           title: '수치는 좋은데 감염 신호',
@@ -202,11 +207,13 @@
           level: 'alert',
           when: {
             all: [
+              { f: 'sleepKnown', op: 'eq', v: true },
               { f: 'objective', op: 'gte', v: 65 },
               { any: [{ f: 'feel', op: 'lte', v: 2 }, { f: 'tagCount', op: 'gte', v: 2 }] },
             ],
           },
           cap: 59,
+          limits: { exercise: 'light', caffeine: 'morning' },
           title: '수치는 좋은데 몸은 안 좋음',
           message: '수치가 놓친 숨은 피로나 초기 이상 가능성이 있습니다. 부하를 줄이고 쉬는 쪽으로 가세요.',
         },
@@ -214,7 +221,7 @@
           id: 'hidden_tag',
           kind: 'hidden_risk',
           level: 'warn',
-          when: { all: [{ f: 'objective', op: 'gte', v: 65 }, { f: 'tagCount', op: 'gte', v: 1 }] },
+          when: { all: [{ f: 'sleepKnown', op: 'eq', v: true }, { f: 'objective', op: 'gte', v: 65 }, { f: 'tagCount', op: 'gte', v: 1 }] },
           cap: null,
           title: '수치는 좋지만 이상 신호 체크됨',
           message: '선택한 이상 신호가 오늘 무리하면 커질 수 있습니다. 강도를 한 단계 낮춰 보세요.',
@@ -223,7 +230,8 @@
           id: 'viral_notice',
           kind: 'notice',
           level: 'warn',
-          when: { all: [{ f: 'objective', op: 'lt', v: 65 }, { f: 'hasViralTag', op: 'eq', v: true }] },
+          // 수치가 좋지 않거나 수면 입력이 없어 위 hidden_viral이 판정되지 않은 경우
+          when: { all: [{ f: 'hasViralTag', op: 'eq', v: true }, { any: [{ f: 'objective', op: 'lt', v: 65 }, { f: 'sleepKnown', op: 'eq', v: false }] }] },
           cap: null,
           limits: { exercise: 'rest' },
           title: '감염 초기 신호 의심',
@@ -233,8 +241,9 @@
           id: 'masked',
           kind: 'masked',
           level: 'warn',
-          when: { all: [{ f: 'objective', op: 'lte', v: 45 }, { f: 'feel', op: 'gte', v: 4 }] },
+          when: { all: [{ f: 'sleepKnown', op: 'eq', v: true }, { f: 'objective', op: 'lte', v: 45 }, { f: 'feel', op: 'gte', v: 4 }] },
           cap: null,
+          limits: { exercise: 'moderate', caffeine: 'morning' }, // 오후 방전·부하 중첩을 막는 쪽
           title: '수치는 나쁜데 컨디션은 좋음',
           message: '일시적으로 각성돼 버티는 상태일 수 있습니다. 오후에 급격히 방전될 수 있으니 부하를 겹쳐 쌓지 마세요.',
         },
@@ -266,16 +275,22 @@
         yellow: { exercise: 'moderate', caffeine: 'morning', alcohol: 'none' },
         red: { exercise: 'light', caffeine: 'morning', alcohol: 'none' },
       },
-      diagnosisMinStrictness: 0.5, // 진단 엄격도가 이 이상일 때만 진단 한도를 적용
+      diagnosisMinStrictness: 0.5, // 진단 엄격도가 이 이상일 때만 진단 한도를 적용. 근거 없음 — 완충 기간 첫날(0.5)까지만
+      text: { none: '하지 않기', rest: '쉬기', suffix: '까지' }, // 화면 문구. 없는 id는 "라벨+까지"
     },
 
     // 입력 정확도. 없는 값은 중간값으로 계산하므로, 입력이 적으면 점수가 실제와 다를 수 있음을 알린다.
     confidence: {
-      weights: { sleep: 3, rhr: 1, exercise: 1, caffeine: 1, alcohol: 1, stress: 1, feel: 2 },
-      high: 8,
-      medium: 5,
+      weights: { sleep: 3, rhr: 1, exercise: 1, caffeine: 1, alcohol: 1, stress: 1, feel: 2 }, // 근거 없음 — 수면·체감을 핵심으로
+      high: 8, // 근거 없음
+      medium: 5, // 근거 없음
       labels: { high: '높음', medium: '보통', low: '낮음' },
       lowBlocksGreen: true, // 정확도 낮음이면 초록불을 주지 않는다(모르면 보수적으로)
+      greenRequires: ['sleep'], // 이 값이 없으면 정확도와 상관없이 초록불을 주지 않는다(수면이 회복의 바탕)
+      blocked: {
+        label: '판단 보류',
+        guide: '핵심 입력(수면 등)이 부족해 초록불 판단을 보류합니다. 수면과 체감을 입력하면 다시 계산됩니다.',
+      },
     },
 
     // 임상 오버라이드. 진단 중에는 예산 상한을 낮추고 관련 항목 감점을 키운다.

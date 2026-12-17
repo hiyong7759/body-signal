@@ -35,8 +35,10 @@
     rec[layer] = rec[layer] || {};
     if (value == null || value === '' || Number.isNaN(value)) delete rec[layer][key];
     else rec[layer][key] = value;
-    if (!Object.keys(rec[layer]).length) delete rec[layer];
-    if (!Object.keys(rec).length) delete state.records[date];
+    // 저장 전에 모델 규칙(범위·허용값)을 거친다. 새로고침 전후 점수가 달라지지 않게
+    const clean = B.normalizeRecord(rec);
+    if (clean) state.records[date] = clean;
+    else delete state.records[date];
     persist();
     renderAll();
   }
@@ -73,6 +75,9 @@
       const el = e.target;
       if (el.tagName !== 'INPUT' || !el.dataset.layer) return;
       setField(el.dataset.layer, el.dataset.key, el.value === '' ? null : +el.value);
+    });
+    $('#form').addEventListener('change', (e) => {
+      if (e.target.tagName === 'INPUT' && e.target.dataset.layer) syncForm(); // 범위 밖 값은 저장된(잘린) 값으로 보여 준다
     });
     $('#form').addEventListener('click', (e) => {
       const b = e.target.closest('button');
@@ -142,7 +147,7 @@
     }
     const order = { alert: 0, warn: 1, info: 2 };
     const sorted = [...r.warnings].sort((a, b) => order[a.level] - order[b.level]);
-    const SHOW = 3;
+    const SHOW = 3; // 근거 없음 — 휴대폰 한 화면에 게이지와 함께 들어오는 개수
     const first = sorted.filter((w, i) => w.level === 'alert' || i < SHOW);
     const rest = sorted.slice(first.length);
     const li = (w) => `<li class="${w.level}"><b>${esc(w.title)}</b>${esc(w.message)}</li>`;
@@ -153,7 +158,7 @@
       <div class="pill ${r.signal}">${EMOJI[r.signal]} ${esc(r.signalLabel)}</div>
       <p class="guide">${esc(r.guide)}</p>
       ${limitsHtml(r)}
-      <div class="hint">신호등 기준: 🟢 ${r.thresholds.green}점 이상 · 🟡 ${r.thresholds.yellow}점 이상${r.cap != null ? ` · 진단 관리 상한 ${r.cap}점` : ''}</div>
+      <div class="hint">신호등 기준: 🟢 ${r.thresholds.green}점 이상 · 🟡 ${r.thresholds.yellow}점 이상${r.cap != null ? ` · 진단 관리 상한 ${r.cap}점` : ''}${r.confidence.greenBlocked ? ' · 입력 부족으로 🟢 보류' : ''}</div>
       ${dxBadges(r)}
       ${warnHtml}
       ${r.missing.length ? `<div class="missing">입력 안 됨: ${r.missing.join(', ')} (없는 값은 중간값으로 계산)</div>` : ''}
@@ -165,7 +170,7 @@
       .filter((l) => l.max)
       .map((l) => `<div class="lim${l.over ? ' over' : ''}" title="기준: ${esc(l.reason)}">
         <span class="k">${esc(l.label)}</span>
-        <span class="v">${l.max === 'none' ? '하지 않기' : l.max === 'rest' ? '쉬기' : `${esc(l.maxLabel)}까지`}</span>
+        <span class="v">${esc(l.maxText)}</span>
         <span class="a">${l.actual ? `지금 ${esc(l.actualLabel)}` : '&nbsp;'}</span>${l.over ? '<span class="o">⚠ 초과</span>' : ''}</div>`);
     return `<div class="limits" aria-label="오늘의 권장 한도">${cells.join('')}</div>`;
   }
@@ -176,10 +181,6 @@
       .map((d) => `<span class="badge dx">🩺 ${esc(d.name || d.categoryLabel)} · ${esc(d.phaseLabel)}${d.daysLeft ? ` · ${d.daysLeft}일 남음` : ''}</span>`);
     if (r.hasRecord && r.confidence.level !== 'high') {
       items.push(`<span class="badge">입력 정확도 ${esc(r.confidence.label)}</span>`);
-    }
-    if (r.gap) {
-      const w = r.warnings.find((x) => x.id === r.gap.id);
-      items.push(`<span class="badge ${w.level}">${r.gap.kind === 'masked' ? '↕' : '⚠'} ${esc(w.title)}</span>`);
     }
     return items.length ? `<div class="badges">${items.join('')}</div>` : '';
   }
@@ -230,7 +231,7 @@
             return `<div class="dx-item"><div class="t">${esc(d.name)}</div>
               <div class="hint">${esc(cat.label)} · ${d.startDate} 시작 · ${span}</div>
               <div>${label}${p.strictness ? ` · 엄격도 ${p.strictness.toFixed(1)}` : ''}${p.reason === 'recovered' ? ' (회복 확인)' : p.reason === 'buffer_end' ? ' (완충 기간 종료)' : p.reason === 'manual' ? ' (직접 종료)' : ''}</div>
-              <div class="row">${d.resolvedOn ? `<button data-dx-reopen="${d.id}">종료 취소(${d.resolvedOn} 종료됨)</button>` : `<button data-dx-end="${d.id}">${date} 종료 처리</button>`}<button class="danger" data-dx-del="${d.id}">삭제</button></div></div>`;
+              <div class="row">${d.resolvedOn ? `<button data-dx-reopen="${esc(d.id)}">종료 취소(${esc(d.resolvedOn)} 종료됨)</button>` : `<button data-dx-end="${esc(d.id)}">${date} 종료 처리</button>`}<button class="danger" data-dx-del="${esc(d.id)}">삭제</button></div></div>`;
           })
           .join('')
       : '<p class="hint">등록된 진단이 없습니다.</p>';
@@ -334,11 +335,17 @@
 
   /* ---------- 공통 ---------- */
 
+  // 저장된 데이터가 손상돼 계산이 실패해도 앱이 빈 화면으로 멈추지 않고, 백업·초기화할 길을 남긴다
   function renderAll() {
     $('#welcome').hidden = Object.keys(state.records).length > 0 || state.diagnoses.length > 0;
-    renderDash();
-    if (view === 'trend') renderTrend();
-    if (view === 'diag') renderDiag();
+    try {
+      renderDash();
+      if (view === 'trend') renderTrend();
+      if (view === 'diag') renderDiag();
+    } catch (err) {
+      console.error(err);
+      $('#dash').innerHTML = `<p class="guide">저장된 데이터로 계산하지 못했습니다. 데이터 탭에서 백업(내보내기)한 뒤 진단 기록을 지우거나 전체 삭제해 주세요.</p><p class="hint">${esc(err.message)}</p>`;
+    }
     if (view === 'data') renderData();
   }
 

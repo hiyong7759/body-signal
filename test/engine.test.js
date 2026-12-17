@@ -276,7 +276,8 @@ test('입력이 적으면 정확도 낮음, 초록불을 주지 않는다', () =
   const r = B.computeDay(TODAY, { records: { [TODAY]: { feel: { score: 4 } } }, profile: {}, diagnoses: [] });
   assert.equal(r.confidence.level, 'low');
   assert.notEqual(r.signal, 'green');
-  assert.ok(ids(r).includes('low_confidence'));
+  assert.equal(r.signalLabel, '판단 보류');
+  assert.ok(r.confidence.greenBlocked);
   assert.equal(B.computeDay(TODAY, day(calm)).confidence.level, 'high');
 });
 
@@ -285,4 +286,87 @@ test('0점 아래로 내려간 만큼 예산 초과분으로 알려 준다', () 
   assert.equal(r.budget, 0);
   assert.ok(r.overdraft > 0);
   assert.equal(B.computeDay(TODAY, day(calm)).overdraft, 0);
+});
+
+/* ---------- 검토 반영(보안·이중 계산·괴리 판정·기준 심박) ---------- */
+
+test('모델: 진단 id는 안전한 글자만, 중복이면 새로 발급', () => {
+  const bad = B.normalizeState({ diagnoses: [
+    { id: 'x"><img src=x onerror=alert(1)>', category: 'infection', startDate: '2026-12-10' },
+    { id: 'same', category: 'infection', startDate: '2026-12-10' },
+    { id: 'same', category: 'digestive', startDate: '2026-12-10' },
+  ] });
+  assert.match(bad.diagnoses[0].id, /^[\w-]+$/);
+  assert.notEqual(bad.diagnoses[1].id, bad.diagnoses[2].id);
+});
+
+test('모델: 진단 기간·완충 기간에 상한, 없는 날짜·범위 밖 날짜는 버린다', () => {
+  const d = B.normalizeDiagnosis({ category: 'infection', startDate: '2026-12-10', durationDays: 1e12, returnBufferDays: 1e9 });
+  assert.equal(d.durationDays, 3650);
+  assert.equal(d.returnBufferDays, 3650);
+  assert.equal(B.normalizeDiagnosis({ category: 'infection', startDate: '2026-13-45' }), null);
+  assert.equal(B.normalizeDiagnosis({ category: 'infection', startDate: '0000-01-01' }), null);
+  // 상한 값으로도 계산이 멈추지 않는다
+  assert.doesNotThrow(() => B.computeDay(TODAY, day(calm, { diagnoses: [d] })));
+});
+
+test('이중 계산 없음: 어제 고강도+과음은 이월로만 깎고, 조합은 경고만(이월 상한 12)', () => {
+  const state = day({ ...calm, quick: { ...calm.quick, exercise: 'hard', exerciseMinutes: 45 } });
+  state.records['2026-12-16'] = { quick: { exercise: 'hard', exerciseMinutes: 45, alcohol: 'heavy', stress: 4 } };
+  const r = B.computeDay(TODAY, state);
+  assert.ok(ids(r).includes('consecutive_hard') && ids(r).includes('hangover_hard_exercise'));
+  assert.ok(!r.breakdown.some((b) => b.key === 'consecutive_hard' || b.key === 'hangover_hard_exercise'));
+  assert.equal(r.breakdown.find((b) => b.key === 'carryover').points, -12);
+});
+
+test('전날 이월에도 오늘의 진단 배수가 붙는다(소화기 진단 중 어제 음주)', () => {
+  const mk = (diagnoses) => {
+    const st = day(calm, { diagnoses });
+    st.records['2026-12-16'] = { quick: { alcohol: 'light' } };
+    return B.computeDay(TODAY, st).breakdown.find((b) => b.key === 'carryover').points;
+  };
+  const dx = [{ id: 'a', category: 'digestive', type: 'acute', startDate: TODAY, durationDays: 5 }];
+  assert.equal(mk(dx), mk([]) * 2);
+});
+
+test('수면 입력 없으면 "수치 양호" 괴리 판정을 하지 않는다', () => {
+  const st = (feel) => ({ records: { [TODAY]: { feel } }, profile: {}, diagnoses: [] });
+  assert.equal(B.computeDay(TODAY, st({ score: 2 })).gap, null);
+  const v = B.computeDay(TODAY, st({ score: 3, tags: ['throat_nose'] }));
+  assert.equal(v.gap.id, 'viral_notice');
+  assert.equal(v.limits.find((l) => l.key === 'exercise').max, 'rest');
+});
+
+test('수면 입력 없으면 다른 값이 다 있어도 초록불을 주지 않는다', () => {
+  const rec = { quick: { exercise: 'light', caffeine: 'morning', alcohol: 'none', stress: 1 }, feel: { score: 5 } };
+  const r = B.computeDay(TODAY, { records: { [TODAY]: rec }, profile: {}, diagnoses: [] });
+  assert.notEqual(r.signal, 'green');
+  assert.equal(r.signalLabel, '판단 보류');
+});
+
+test('"몸은 안 좋음" 괴리면 운동 가벼움·카페인 오전까지로 조인다', () => {
+  const r = B.computeDay(TODAY, day({ ...calm, feel: { score: 2 } }));
+  assert.equal(r.gap.id, 'hidden_feel');
+  const lim = Object.fromEntries(r.limits.map((l) => [l.key, l.max]));
+  assert.equal(lim.exercise, 'light');
+  assert.equal(lim.caffeine, 'morning');
+});
+
+test('자동 기준 심박에 아픈 날이 섞이지 않아 가짜 회복 판정이 나지 않는다', () => {
+  const records = {};
+  for (let i = 7; i <= 12; i++) records[B.addDays(TODAY, -i)] = { auto: { rhr: 57 } }; // 진단 전 평소
+  for (let i = 1; i <= 6; i++) records[B.addDays(TODAY, -i)] = { auto: { rhr: 66 }, feel: { score: 3 } }; // 아픈 동안
+  records[TODAY] = { ...calm, auto: { ...calm.auto, rhr: 66 }, feel: { score: 4 } };
+  const dx = [{ id: 'a', category: 'infection', type: 'acute', startDate: B.addDays(TODAY, -6), durationDays: 3, returnBufferDays: 5 }];
+  const r = B.computeDay(TODAY, { records, profile: {}, diagnoses: dx });
+  assert.equal(r.diagnoses[0].phase, 'returning');
+  assert.equal(r.facts.baseline, 57);
+  assert.equal(r.facts.rhrDelta, 9);
+});
+
+test('기준 심박이 있으면 심박 입력 없는 날은 회복으로 인정하지 않는다', () => {
+  const dx = { id: 'a', category: 'infection', type: 'acute', startDate: '2026-12-10', durationDays: 3, returnBufferDays: 3 };
+  const profile = { baselineRhr: 57 };
+  assert.equal(B.diagnosisPhase(dx, '2026-12-13', { '2026-12-13': { feel: { score: 5 } } }, profile, B.rules).phase, 'returning');
+  assert.equal(B.diagnosisPhase(dx, '2026-12-13', { '2026-12-13': { feel: { score: 5 }, auto: { rhr: 58 } } }, profile, B.rules).phase, 'resolved');
 });

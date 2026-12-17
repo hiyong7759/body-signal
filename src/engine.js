@@ -49,10 +49,14 @@
   /* ---------- 기준선 ---------- */
 
   // 기준 안정시 심박을 직접 안 넣었을 때, 직전 14일 중앙값을 쓴다(5일 이상 있을 때만).
-  function autoBaseline(records, date) {
+  // skip(날짜, 기록)이 참인 날(아픈 날 등)은 빼서, 아픈 동안 기준이 같이 올라가지 않게 한다.
+  function autoBaseline(records, date, skip) {
     const vals = [];
     for (let i = 1; i <= 14; i++) {
-      const v = num(records[addDays(date, -i)]?.auto?.rhr);
+      const d = addDays(date, -i);
+      const rec = records[d];
+      if (skip && rec && skip(d, rec)) continue;
+      const v = num(rec?.auto?.rhr);
       if (v != null) vals.push(v);
     }
     if (vals.length < 5) return null;
@@ -63,12 +67,23 @@
 
   /* ---------- 진단 상태 ---------- */
 
+  const hasViral = (rec, rules) => (rec?.feel?.tags || []).some((id) => rules.tags.find((t) => t.id === id)?.viral);
+
+  // 급성 진단 기간~완충 기간에 든 날인지. 이런 날의 심박은 평소 기준 계산에서 뺀다.
+  function inAcuteWindow(d, diagnoses, rules) {
+    return (diagnoses || []).some((x) => {
+      if (x.type === 'chronic' || !x.startDate || d < x.startDate) return false;
+      const end = addDays(x.startDate, Math.max(1, +x.durationDays || 1) - 1 + Math.max(1, +(x.returnBufferDays ?? rules.diagnosis.defaultReturnBufferDays)));
+      return d <= end;
+    });
+  }
+
   function isRecovered(rec, cond, baseline) {
     if (!rec) return false;
     const feel = num(rec.feel?.score);
     const rhr = num(rec.auto?.rhr);
     if (feel == null || feel < cond.feelMin) return false;
-    if (rhr != null && baseline != null && rhr - baseline > cond.rhrDeltaMax) return false;
+    if (baseline != null && (rhr == null || rhr - baseline > cond.rhrDeltaMax)) return false; // 기준이 있으면 심박 확인까지 해야 회복
     return true;
   }
 
@@ -93,12 +108,14 @@
     if (date <= end) return { phase: 'active', strictness: 1, daysLeft: diffDays(end, date) + 1 };
 
     const cond = { ...R.defaultReturnCondition, ...(diag.returnCondition || {}) };
-    for (let d = addDays(end, 1); d <= date; d = addDays(d, 1)) {
-      const base = num(profile.baselineRhr) ?? autoBaseline(records, d);
+    const buffer = Math.max(1, +(diag.returnBufferDays ?? R.defaultReturnBufferDays));
+    // 회복 비교 기준은 진단 시작 전 14일로 고정한다(아픈 동안의 심박이 기준에 섞이지 않게)
+    const base = num(profile.baselineRhr) ?? autoBaseline(records, diag.startDate, (d, rec) => hasViral(rec, rules));
+    const lastCheck = addDays(end, buffer);
+    for (let d = addDays(end, 1); d <= date && d <= lastCheck; d = addDays(d, 1)) {
       if (isRecovered(records[d], cond, base)) return { phase: 'resolved', strictness: 0, reason: 'recovered' };
     }
 
-    const buffer = Math.max(1, +(diag.returnBufferDays ?? R.defaultReturnBufferDays));
     const after = diffDays(date, end); // 기간 종료 다음 날 = 1
     if (after > buffer) return { phase: 'resolved', strictness: 0, reason: 'buffer_end' };
     const s = R.returnBufferStart * (1 - (after - 1) / buffer);
@@ -107,7 +124,7 @@
 
   /* ---------- 오늘 사실(facts) ---------- */
 
-  function buildFacts(date, records, profile, rules, th) {
+  function buildFacts(date, records, profile, rules, th, diagnoses) {
     const rec = records[date] || {};
     const a = rec.auto || {};
     const q = rec.quick || {};
@@ -117,7 +134,7 @@
     const sleepHours = num(a.sleepHours);
     const sleepScore = num(a.sleepScore);
     const rhr = num(a.rhr);
-    const baseline = num(profile.baselineRhr) ?? autoBaseline(records, date);
+    const baseline = num(profile.baselineRhr) ?? autoBaseline(records, date, (d, r) => hasViral(r, rules) || inAcuteWindow(d, diagnoses, rules));
     const rhrDelta = rhr != null && baseline != null ? rhr - baseline : null;
     const stress = num(q.stress);
     const tags = Array.isArray(f.tags) ? f.tags : [];
@@ -134,7 +151,7 @@
     }
 
     const prevQ = records[addDays(date, -1)]?.quick || {};
-    const prevHard = prevQ.exercise === 'hard';
+    const prevHard = levelOf('exercise', prevQ.exercise) === 3;
 
     const facts = {
       date,
@@ -149,6 +166,7 @@
       stressHigh: stress == null ? null : stress >= th.stressHigh,
       rhrWarn: rhrDelta == null ? null : rhrDelta >= th.rhrWarnDelta,
       sleepPoor,
+      sleepKnown,
       sleepDebt: debt,
       fatigue: debt >= F.debtLimitHours || tags.includes(F.tagId),
       hardStreak: exerciseLevel === 3 && prevHard,
@@ -210,7 +228,7 @@
     }
 
     // 2) 오늘 사실
-    const facts = buildFacts(date, records, profile, rules, th);
+    const facts = buildFacts(date, records, profile, rules, th, state.diagnoses);
     const breakdown = [];
     const warnings = [];
     const add = (key, label, points, group, note) => {
@@ -268,11 +286,12 @@
 
     const prevRec = records[addDays(date, -1)];
     if (prevRec?.quick) {
+      const CO = rules.carryover;
       const prev = rawLoads(prevRec.quick, rules);
-      const ratio = rules.carryover.ratio;
-      const carry = Object.keys(ratio).reduce((s, k) => s + (prev[k] || 0) * ratio[k], 0);
+      const sum = Object.keys(CO.ratio).reduce((s, k) => s + (prev[k] || 0) * CO.ratio[k] * mult(k), 0);
+      const carry = Math.min(CO.max, sum);
       loadSum += carry;
-      add('carryover', '전날 부하 이월', -carry, 'load', '어제 운동·음주·스트레스의 남은 영향');
+      add('carryover', CO.label, -carry, 'load', CO.note);
     }
 
     // 5) 위험 조합(-)
@@ -358,16 +377,14 @@
     };
     const score = Object.entries(C.weights).reduce((s, [k, w]) => s + (have[k] ? w : 0), 0);
     const confLevel = score >= C.high ? 'high' : score >= C.medium ? 'medium' : 'low';
-    let greenBlocked = false;
-    if (confLevel === 'low' && C.lowBlocksGreen && signal === 'green') {
-      signal = 'yellow';
-      greenBlocked = true;
-      warnings.push({ id: 'low_confidence', kind: 'data', level: 'info', title: '입력이 적어 판단 보류', message: '수면·체감 같은 핵심 값이 빠져 있어 초록불 대신 노란불로 보여 줍니다. 입력을 채우면 다시 계산됩니다.' });
-    }
+    const missingForGreen = C.greenRequires.filter((k) => !have[k]);
+    const greenBlocked = signal === 'green' && ((confLevel === 'low' && C.lowBlocksGreen) || missingForGreen.length > 0);
+    if (greenBlocked) signal = 'yellow';
+    const level = greenBlocked ? C.blocked : S2.levels[signal];
 
     // 10) 오늘의 권장 한도: 신호등 기본값에 괴리·진단 한도를 겹쳐 가장 엄격한 쪽을 쓴다
     const LM = rules.limits;
-    const sources = [{ limits: LM.bySignal[signal], reason: `신호등 ${S2.levels[signal].label}` }, ...gapLimits];
+    const sources = [{ limits: LM.bySignal[signal], reason: `신호등 ${level.label}` }, ...gapLimits];
     for (const x of live) {
       if (x.strictness >= LM.diagnosisMinStrictness && cat(x).limits) sources.push({ limits: cat(x).limits, reason: x.diag.name || cat(x).label });
     }
@@ -385,6 +402,7 @@
       return {
         key, label, max,
         maxLabel: opts.find((o) => o.id === max)?.label,
+        maxText: max == null ? null : LM.text[max] ?? `${opts.find((o) => o.id === max)?.label}${LM.text.suffix}`,
         actual,
         actualLabel: opts.find((o) => o.id === actual)?.label ?? null,
         over: actual != null && max != null && lv(actual) > lv(max),
@@ -407,8 +425,8 @@
       objective: Math.round(objective),
       cap: cap < 100 ? Math.round(cap) : null,
       signal,
-      signalLabel: S2.levels[signal].label,
-      guide: S2.levels[signal].guide,
+      signalLabel: level.label,
+      guide: level.guide,
       thresholds: { green: greenMin, yellow: yellowMin },
       breakdown,
       warnings,
@@ -425,7 +443,7 @@
         reason: x.reason,
       })),
       limits,
-      overdraft: rawTotal < 0 ? Math.round(-rawTotal) : 0,
+      overdraft: budget === 0 && rawTotal < 0 ? Math.round(-rawTotal) : 0, // 0점일 때만: 0점끼리 얼마나 넘쳤는지 구분
       confidence: { level: confLevel, label: C.labels[confLevel], score, greenBlocked },
       missing,
       hasRecord: Object.keys(rec).length > 0,
