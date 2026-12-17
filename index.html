@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BodySignal — 회복 예산</title>
+  <link rel="stylesheet" href="src/style.css">
+</head>
+<body>
+  <!--
+    존재 이유: 설치 없이 이 파일을 브라우저로 열기만 하면 앱이 도는 화면 틀.
+    위쪽은 고른 날짜와 탭, 본문은 탭별 화면(오늘·추이·진단·데이터)이며 내용은 app.js가 채운다.
+  -->
+  <header class="top">
+    <h1>BodySignal <span class="sub">회복 예산</span></h1>
+    <div class="datebar" role="group" aria-label="날짜 선택">
+      <button id="prev" aria-label="전날">◀</button>
+      <input type="date" id="date" aria-label="날짜">
+      <button id="next" aria-label="다음 날">▶</button>
+      <button id="todayBtn" class="ghost">오늘</button>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-view="today" aria-selected="true">오늘</button>
+      <button role="tab" data-view="trend" aria-selected="false">추이</button>
+      <button role="tab" data-view="diag" aria-selected="false">진단</button>
+      <button role="tab" data-view="data" aria-selected="false">데이터</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- 오늘: 대시보드 + 빠른 입력 -->
+    <section id="v-today" data-view="today">
+      <div id="welcome" class="card welcome" hidden>
+        <p>기록이 아직 없습니다. 아래에 바로 입력하거나, 14일치 샘플로 앱 반응을 먼저 볼 수 있습니다.</p>
+        <button id="loadSample" class="primary">샘플 14일 불러오기</button>
+      </div>
+
+      <div id="dash" class="card dash" aria-live="polite"></div>
+
+      <form id="form" class="card" autocomplete="off" onsubmit="return false">
+        <h2>30초 입력</h2>
+
+        <fieldset>
+          <legend>수치 <span class="hint">워치·헬스 앱에서 보이는 값</span></legend>
+          <div class="grid4">
+            <label>수면 시간(h)<input type="number" inputmode="decimal" step="0.1" min="0" max="24" data-layer="auto" data-key="sleepHours"></label>
+            <label>수면 점수<input type="number" inputmode="numeric" min="0" max="100" data-layer="auto" data-key="sleepScore"></label>
+            <label>안정시 심박<input type="number" inputmode="numeric" min="20" max="220" data-layer="auto" data-key="rhr"></label>
+            <label>걸음 수<input type="number" inputmode="numeric" min="0" step="100" data-layer="auto" data-key="steps"></label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend>수면 개운함</legend>
+          <div class="seg" data-pick data-layer="quick" data-key="wakeRefreshed" data-scale="5" data-low="나쁨" data-high="상쾌"></div>
+        </fieldset>
+
+        <fieldset>
+          <legend>운동</legend>
+          <div class="seg" data-pick data-layer="quick" data-key="exercise" data-options="exercise"></div>
+          <label class="inline">시간(분) <input type="number" inputmode="numeric" min="0" max="600" step="5" data-layer="quick" data-key="exerciseMinutes" class="short"></label>
+        </fieldset>
+
+        <fieldset>
+          <legend>카페인</legend>
+          <div class="seg" data-pick data-layer="quick" data-key="caffeine" data-options="caffeine"></div>
+        </fieldset>
+
+        <fieldset>
+          <legend>음주</legend>
+          <div class="seg" data-pick data-layer="quick" data-key="alcohol" data-options="alcohol"></div>
+        </fieldset>
+
+        <fieldset>
+          <legend>스트레스 <span class="hint">정신적 피로·긴장</span></legend>
+          <div class="seg" data-pick data-layer="quick" data-key="stress" data-scale="5" data-low="편안" data-high="극심"></div>
+        </fieldset>
+
+        <fieldset class="feel">
+          <legend>오늘 체감 컨디션 <span class="hint">수치가 좋아도 몸이 다르면 여기가 우선</span></legend>
+          <div class="seg" data-pick data-layer="feel" data-key="score" data-scale="5" data-low="매우 나쁨" data-high="최상"></div>
+          <div id="tags" class="chips" role="group" aria-label="이상 신호"></div>
+        </fieldset>
+
+        <details class="scenarios">
+          <summary>시나리오로 채워 보기(시연)</summary>
+          <p class="hint">누르면 선택한 날의 입력이 통째로 바뀝니다.</p>
+          <div id="scenarioBtns" class="row"></div>
+        </details>
+      </form>
+    </section>
+
+    <!-- 추이 -->
+    <section id="v-trend" data-view="trend" hidden>
+      <div class="card">
+        <div class="row between">
+          <h2>회복 예산 추이</h2>
+          <select id="range" aria-label="기간">
+            <option value="7">7일</option>
+            <option value="14" selected>14일</option>
+            <option value="30">30일</option>
+          </select>
+        </div>
+        <div id="trendBars" class="bars"></div>
+        <div id="trendSummary"></div>
+      </div>
+      <div class="card"><h2>주간 비교</h2><div id="weeks"></div></div>
+    </section>
+
+    <!-- 진단 -->
+    <section id="v-diag" data-view="diag" hidden>
+      <div class="card">
+        <h2>진단 기록</h2>
+        <p class="hint">병원에서 진단받은 내용을 등록하면 관련 지표의 감점과 경고 기준이 엄격해지고, 기간이 끝나면 단계적으로 복귀합니다. 진단·치료를 대신하지 않습니다.</p>
+        <div id="diagList"></div>
+      </div>
+      <form id="diagForm" class="card" autocomplete="off" onsubmit="return false">
+        <h2>진단 추가</h2>
+        <div class="grid2">
+          <label>분류<select id="dxCategory"></select></label>
+          <label>유형
+            <select id="dxType">
+              <option value="acute">급성/단기</option>
+              <option value="chronic">만성/추적 관리</option>
+            </select>
+          </label>
+          <label>진단명(선택)<input type="text" id="dxName" maxlength="60" placeholder="예: 독감"></label>
+          <label>시작일<input type="date" id="dxStart"></label>
+          <label>관리·처방 기간(일)<input type="number" id="dxDays" min="1" value="7"></label>
+          <label>완충 기간(일)<input type="number" id="dxBuffer" min="1" value="3"></label>
+          <label>복귀 체감 점수 ≥<input type="number" id="dxFeel" min="1" max="5" value="4"></label>
+          <label>복귀 심박 상승 ≤(bpm)<input type="number" id="dxRhr" value="3"></label>
+        </div>
+        <p class="hint">복귀 조건: 기간이 끝난 뒤 위 체감 점수·심박 조건을 만족하는 기록이 생기면 정상으로 돌아갑니다. 만족하지 못해도 완충 기간이 지나면 정상 모드로 전환됩니다. 만성은 직접 종료할 때까지 유지됩니다.</p>
+        <button id="dxAdd" class="primary">추가</button>
+      </form>
+    </section>
+
+    <!-- 데이터 -->
+    <section id="v-data" data-view="data" hidden>
+      <div class="card">
+        <h2>기준 안정시 심박</h2>
+        <label class="inline">평소 안정시 심박(bpm) <input type="number" id="baseline" min="30" max="120" class="short"></label>
+        <p class="hint" id="baselineHint"></p>
+      </div>
+      <div class="card">
+        <h2>수치 가져오기(CSV)</h2>
+        <p class="hint">헤더 예: <code>date,sleepHours,sleepScore,rhr,steps</code> — 수치(자동 수집 계층)만 채우고 다른 입력은 그대로 둡니다.</p>
+        <textarea id="csv" rows="5" placeholder="date,sleepHours,sleepScore,rhr,steps&#10;2026-12-16,7.2,80,58,9000"></textarea>
+        <div class="row"><button id="csvImport" class="primary">가져오기</button><span id="csvMsg" class="hint"></span></div>
+      </div>
+      <div class="card">
+        <h2>백업·복원(JSON)</h2>
+        <div class="row">
+          <button id="exportJson">내보내기(파일)</button>
+          <label class="filebtn">불러오기(파일 교체)<input type="file" id="importJson" accept="application/json,.json" hidden></label>
+        </div>
+        <span id="jsonMsg" class="hint"></span>
+      </div>
+      <div class="card">
+        <h2>샘플·초기화</h2>
+        <div class="row">
+          <button id="loadSample2">샘플 14일로 교체</button>
+          <button id="resetAll" class="danger">전체 삭제</button>
+        </div>
+        <p class="hint">데이터는 이 브라우저(localStorage)에만 저장됩니다.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="src/rules.js"></script>
+  <script src="src/engine.js"></script>
+  <script src="src/model.js"></script>
+  <script src="src/samples.js"></script>
+  <script src="src/app.js"></script>
+</body>
+</html>
